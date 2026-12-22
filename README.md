@@ -58,14 +58,19 @@ scripts/run_basic_tests.sh DOCKER_IMAGE DIRACOS_INSTALLER_FILENAME
 
 ### Making a release
 
-To ensure reproducibility, releases are made from build artifacts of previous pipelines and tagged via GitHub Actions by triggering the [Create release](https://github.com/DIRACGrid/DIRACOS2/actions/workflows/release.yaml?query=workflow%3A%22Create+release%22) workflow. This workflow runs [`scripts/make_release.py`](https://github.com/DIRACGrid/DIRACOS2/blob/main/scripts/make_release.py) and has the following optional parameters:
+To ensure reproducibility, releases are made from build artifacts of previous pipelines, in two steps:
 
-* **Run ID**: The GitHub Actions workflow run ID whose artifacts will be released. If not given, defaults to the most recent build of the `main` branch.
-* **Version number**: A [PEP-440](https://www.python.org/dev/peps/pep-0440/) compliant version number. If not given, defaults to the `version` field in `construct.yaml` rounded to the next full release (e.g. `2.4a5` becomes `2.4`, `2.1` stays `2.1`). Passing an explicit pre-release marks the release as a pre-release in GitHub and does not affect the `latest` alias.
+1. Trigger the [Create draft release](https://github.com/DIRACGrid/DIRACOS2/actions/workflows/release.yaml) workflow. It runs [`scripts/make_release.py`](https://github.com/DIRACGrid/DIRACOS2/blob/main/scripts/make_release.py), which creates a draft release with the installers and the release notes.
+2. A release manager checks the draft on the [releases page](https://github.com/DIRACGrid/DIRACOS2/releases) and publishes it. This creates the tag and makes it the `latest` release.
 
-The `version` field in `construct.yaml` is rolling bookkeeping rather than something that is hand-edited per release: after each release, a commit is pushed to `main` bumping it to the next alpha (skipped if that would be a downgrade). The binary installer's embedded version is rewritten at release time by `make_release.py`.
+The workflow has the following optional parameters:
 
-If the release process fails, a draft release may be left in GitHub. After the issue has been fixed it can be safely deleted before rerunning the CI.
+* **Run ID**: The GitHub Actions workflow run ID whose artifacts will be released. If not given, defaults to the most recent build of the `main` branch, which must have succeeded.
+* **Version number**: A [PEP-440](https://www.python.org/dev/peps/pep-0440/) compliant version number. If not given, defaults to the version after the latest release (e.g. `2.66` after `2.65`). Passing an explicit pre-release marks the release as a pre-release in GitHub and does not affect the `latest` alias.
+
+The `version` field in `construct.yaml` is only the version of the development builds, and does not need to change for a release. The binary installer's embedded version is rewritten at release time by `make_release.py`.
+
+If the release process fails, a draft release may be left in GitHub. Delete it before running the workflow again.
 
 ### Building customised packages
 
