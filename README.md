@@ -65,7 +65,7 @@ To ensure reproducibility, releases are made from build artifacts of previous pi
 
 The workflow has the following optional parameters:
 
-* **Run ID**: The GitHub Actions workflow run ID whose artifacts will be released. If not given, defaults to the most recent build of the `main` branch, which must have succeeded.
+* **Run ID**: The GitHub Actions workflow run ID whose artifacts will be released. If not given, defaults to the most recent build of the `main` branch, which must have succeeded. If files in `.github/workflows` changed on `main` since the build, GitHub may refuse to create the draft: use a newer build.
 * **Version number**: A [PEP-440](https://www.python.org/dev/peps/pep-0440/) compliant version number. If not given, defaults to the version after the latest release (e.g. `2.66` after `2.65`). Passing an explicit pre-release marks the release as a pre-release in GitHub and does not affect the `latest` alias.
 
 The `version` field in `construct.yaml` is only the version of the development builds, and does not need to change for a release. The binary installer's embedded version is rewritten at release time by `make_release.py`.

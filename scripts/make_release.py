@@ -62,7 +62,13 @@ def main(
             headers=headers,
         )
         r.raise_for_status()
-        run_id = r.json()["workflow_runs"][0]["id"]
+        # The branch filter also matches pull requests from a "main" branch in a fork
+        runs = [
+            run
+            for run in r.json()["workflow_runs"]
+            if (run["head_repository"] or {}).get("id") == run["repository"]["id"]
+        ]
+        run_id = runs[0]["id"]
         logging.info(f"Run ID was not provided, using: {run_id}")
 
     this_version = requested_version or get_next_version(get_releases())
@@ -137,7 +143,7 @@ def get_releases():
 
 
 def get_next_version(releases):
-    """Get the version after the latest published release, e.g. 2.66 after 2.65
+    """Get the version after the latest published release, e.g. 2.66 after 2.65 or 2.65.1
 
     :param list releases: The releases, as returned by ``get_releases``
     """
@@ -150,7 +156,7 @@ def get_next_version(releases):
         except InvalidVersion:
             logging.info(f"Skipping invalid tag {release['tag_name']}")
     latest = max(versions).release
-    return ".".join(map(str, latest[:-1] + (latest[-1] + 1,)))
+    return f"{latest[0]}.{latest[1] + 1}"
 
 
 def get_installer_artifacts(run_id, platform):
@@ -388,6 +394,12 @@ def make_draft_release(installers, version, release_notes):
         },
         headers=headers,
     )
+    if r.status_code in (403, 404):
+        # The workflow token cannot target a commit whose workflow files differ from main
+        raise RuntimeError(
+            f"GitHub refused to create the draft ({r.status_code}: {r.text}). If the "
+            "workflow files changed on main since this build, use a newer build of main"
+        )
     r.raise_for_status()
     release_data = r.json()
     logging.info(f"Created draft release at: {release_data['html_url']}")
@@ -455,6 +467,7 @@ def _release(tag, draft=False, prerelease=False):
 
 
 assert get_next_version([_release("2.9"), _release("2.65")]) == "2.66"
+assert get_next_version([_release("2.65"), _release("2.65.1")]) == "2.66"
 assert get_next_version([_release("2.65"), _release("2.66", draft=True)]) == "2.66"
 assert (
     get_next_version([_release("2.65"), _release("2.66a1", prerelease=True)]) == "2.66"
