@@ -1,10 +1,10 @@
-name: Create release
+name: Create draft release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number (optional)'
+        description: 'Version number (optional, defaults to the one after the latest release)'
         required: false
         default: ''
       run_id:
@@ -26,9 +26,9 @@ jobs:
     name: create-release
     if: github.repository == 'DIRACGrid/DIRACOS2'
     runs-on: ubuntu-latest
-    # The release is created with secrets.GH_TOKEN, not the GITHUB_TOKEN.
     permissions:
-      contents: read
+      actions: read # download the installers of the build
+      contents: write # create the draft release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,10 +37,10 @@ jobs:
         with:
           cache: true
           environments: release
-      - name: Create release
+      # The workflow token cannot create a tag: a release manager publishes the draft.
+      - name: Create draft release
         env:
-          # zizmor: ignore[secrets-outside-env] release creation; no GitHub environment needed
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.inputs.run_id }}
           VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |

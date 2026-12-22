@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 import argparse
-import base64
 import difflib
 from pathlib import Path
 from io import BytesIO
@@ -8,14 +7,12 @@ import logging
 import re
 import subprocess
 import tempfile
-import time
 import zipfile
 
 from packaging.version import Version, InvalidVersion
 import requests
 from uritemplate import expand as uri_expand
 
-CONSTRUCT_VERSION_PATTERN = re.compile(r"version: *(\d+\.\d.+) *\n")
 END_HEADER_MAGIC = b"@@END_HEADER@@"
 PLATFORM_MAPPING = {
     "linux-64": "Linux-x86_64",
@@ -40,11 +37,11 @@ def main(
 
     1. Download the artifact from a GitHub Actions CI run
     2. Editing it in place to change the version number
-    3. Creating a pre-release in GitHub
-    4. Uploading release artifacts to the new pre-release
-    5. If the version number is not a pre-release: converting the pre-release to a full release
-       causing the "latest" release to update
-    6. Editing the current "main" branch to be one version higher than the current latest release
+    3. Creating a draft release in GitHub
+    4. Uploading release artifacts to the draft
+
+    The script stops there. A release manager then publishes the draft on GitHub, which
+    creates the tag: the workflow token is not allowed to create tags.
 
     Authentication is performed using the GitHub API token which is automatically made available
     to all GitHub Actions jobs.
@@ -52,7 +49,8 @@ def main(
     :param str run_id: The GitHub Actions run ID or, if missing, defaults to the most recent
     :param str artifacts_dir: Directory containing artefacts
     :param str requested_version: A version to embed in the DIRACOS2 installer, overriding
-        the pre-existing value from when it was built
+        the pre-existing value from when it was built. Defaults to the version after the
+        latest published release.
     :param str workflow_fn: The name of the GitHub Actions workflow configuration file
     :param str release_notes_fn: Path to a file containing release notes
     """
@@ -64,8 +62,17 @@ def main(
             headers=headers,
         )
         r.raise_for_status()
-        run_id = r.json()["workflow_runs"][0]["id"]
+        # The branch filter also matches pull requests from a "main" branch in a fork
+        runs = [
+            run
+            for run in r.json()["workflow_runs"]
+            if (run["head_repository"] or {}).get("id") == run["repository"]["id"]
+        ]
+        run_id = runs[0]["id"]
         logging.info(f"Run ID was not provided, using: {run_id}")
+
+    this_version = requested_version or get_next_version(get_releases())
+    logging.info(f"{'Mock release' if dry_run else 'Releasing'} {this_version}")
 
     # Download the artifacts
     installers = {}
@@ -86,15 +93,6 @@ def main(
         header = header.decode()
         installer_metadata = dict(re.findall(r"# ([A-Z]+): +(.+)", header))
         logging.info(f"Found installer metadata {installer_metadata}")
-        this_version, next_version = get_version(requested_version, installer_metadata)
-        if dry_run:
-            logging.info(
-                f"Mock release {this_version} next version will be {next_version}"
-            )
-        else:
-            logging.info(
-                f"Releasing {this_version} next version will be {next_version}"
-            )
         # There should be one instance of the version string in the header, one
         # to set $INSTALLER_VER and the rest should be "DIRACOS $VER".
         assert (
@@ -113,10 +111,7 @@ def main(
     if dry_run:
         print(release_notes)
     else:
-        # Create the GitHub release
-        make_release(installers, this_version, release_notes)
-        # Update the construct.yaml on main
-        bump_version_in_main(next_version)
+        make_draft_release(installers, this_version, release_notes)
 
 
 def get_artifacts_zip(artifacts, artifact_name):
@@ -140,36 +135,28 @@ def get_artifacts_zip(artifacts, artifact_name):
     return decoding_classes[r.headers["Content-Type"]](BytesIO(r.content))
 
 
-def get_version(version, installer_metadata):
-    """Extract the version from the metadata written by conda-constructor
+def get_releases():
+    """Get the releases of DIRACOS2, drafts included if the token can see them"""
+    r = requests.get(f"{api_root}/releases", params={"per_page": 100}, headers=headers)
+    r.raise_for_status()
+    return r.json()
 
-    This function is fragile and based on the implementation of conda-constructor in
-    https://github.com/conda/constructor/blob/master/constructor/header.sh
 
-    :param str version: Override the version data contained in the DIRACOS2 installer with this version number
-    :param dict installer_metadata: The metadata extracted from the header of the DIRACOS2 installer
-    :returns: A tuple of ``str`` containing (current_version, next_version)
+def get_next_version(releases):
+    """Get the version after the latest published release, e.g. 2.66 after 2.65 or 2.65.1
+
+    :param list releases: The releases, as returned by ``get_releases``
     """
-    if version is None:
-        # If no version is given, convert the build version number to a release version
-        version = Version(installer_metadata["VER"])
-        version = ".".join(map(str, version.release))
-    version = Version(version)
-
-    if version.is_prerelease:
-        # Bump the pre-release digit
-        next_version = [
-            ".".join(map(str, version.release)),
-            "".join(map(str, version.pre[:-1] + (version.pre[-1] + 1,))),
-        ]
-    else:
-        # Bump the least significant digit
-        next_version = [
-            ".".join(map(str, version.release[:-1] + (version.release[-1] + 1,))),
-            "a1",
-        ]
-
-    return str(version), "".join(next_version)
+    versions = []
+    for release in releases:
+        if release["draft"] or release["prerelease"]:
+            continue
+        try:
+            versions.append(Version(release["tag_name"]))
+        except InvalidVersion:
+            logging.info(f"Skipping invalid tag {release['tag_name']}")
+    latest = max(versions).release
+    return f"{latest[0]}.{latest[1] + 1}"
 
 
 def get_installer_artifacts(run_id, platform):
@@ -252,10 +239,10 @@ def changes_since_last_version(version, environment_yaml, platform):
     alt_platform = PLATFORM_MAPPING[platform]
 
     # Find the previous release
-    r = requests.get(f"{api_root}/releases", params={"per_page": 100}, headers=headers)
-    r.raise_for_status()
     releases = {}
-    for release in r.json():
+    for release in get_releases():
+        if release["draft"]:
+            continue
         for asset in release["assets"]:
             # TODO: This first entry should be removed
             if asset["name"] in [
@@ -378,18 +365,22 @@ def make_release_notes(version, installers):
     )
 
 
-def make_release(installers, version, release_notes):
-    """Create a new GitHub release using the given data
+def make_draft_release(installers, version, release_notes):
+    """Create a draft GitHub release using the given data
 
-    This function always makes a pre-release first to ensure the "latest" release never corresponds
-    to one without artifacts uploaded. If the new version number is not a pre-release, as
-    determined by PEP-440, it is promoted to at full release after the uploads have completed
-    successfully.
+    The release stays a draft, so the "latest" release never corresponds to one without
+    artifacts uploaded. A release manager publishes it.
 
     :param bytes installers: The result of ``get_installer_artifacts``
     :param str version: The version of the new release
     :param str release_notes: Release notes to include in the release description
     """
+    if any(release["tag_name"] == version for release in get_releases()):
+        raise RuntimeError(
+            f"A release or a draft already exists for {version}: delete the draft or "
+            "choose another version"
+        )
+
     # Create a draft release
     r = requests.post(
         f"{api_root}/releases",
@@ -403,6 +394,12 @@ def make_release(installers, version, release_notes):
         },
         headers=headers,
     )
+    if r.status_code in (403, 404):
+        # The workflow token cannot target a commit whose workflow files differ from main
+        raise RuntimeError(
+            f"GitHub refused to create the draft ({r.status_code}: {r.text}). If the "
+            "workflow files changed on main since this build, use a newer build of main"
+        )
     r.raise_for_status()
     release_data = r.json()
     logging.info(f"Created draft release at: {release_data['html_url']}")
@@ -461,70 +458,20 @@ def make_release(installers, version, release_notes):
         )
         r.raise_for_status()
 
-    # Publish the release
-    r = requests.patch(
-        release_data["url"],
-        json={
-            "draft": False,
-        },
-        headers=headers,
-    )
-    r.raise_for_status()
-    release_data = r.json()
-    logging.info(f"Published release at: {release_data['html_url']}")
+    logging.info(f"Review and publish the draft: {release_data['html_url']}")
 
 
-def bump_version_in_main(new_version):
-    """Edit the construct.yaml file on main to correspond to the next DIRACOS2 version
-
-    :param str new_version: The next version number of DIRACOS2
-    """
-    r = requests.get(f"{api_root}/contents/construct.yaml", headers=headers)
-    r.raise_for_status()
-    file_info = r.json()
-    data = base64.b64decode(file_info["content"]).decode()
-
-    if match := CONSTRUCT_VERSION_PATTERN.search(data):
-        if Version(new_version) <= Version(match.groups()[0]):
-            logging.info(
-                "Skipping construct.yaml version bump as new_version is outdated"
-            )
-            return
-    else:
-        raise NotImplementedError("Failed to find the version from construct.yaml")
-
-    new_data, num_subs = CONSTRUCT_VERSION_PATTERN.subn(
-        f"version: {new_version}\n", data
-    )
-    if num_subs != 1:
-        raise RuntimeError(num_subs)
-
-    data = {
-        "message": f"Bump version to {new_version}",
-        "content": base64.b64encode(new_data.encode()).decode(),
-        "sha": file_info["sha"],
-        "branch": "main",
-    }
-    logging.info(f"Bumping version of {file_info['url']} with: {data}")
-    # At some point the following PUT started failing with 409 Conflict
-    # Let's try adding a sleep to see if that avoids the issue
-    time.sleep(30)
-    r = requests.put(
-        file_info["url"],
-        json=data,
-        headers=headers,
-    )
-    r.raise_for_status()
-    logging.info(
-        f"Pushed commit to bump version to {new_version} as {r.json()['commit']['html_url']}"
-    )
+# Crude unit tests for get_next_version
+def _release(tag, draft=False, prerelease=False):
+    return {"tag_name": tag, "draft": draft, "prerelease": prerelease}
 
 
-# Crude unit tests for get_version
-assert get_version(None, {"VER": "2.0a1"}) == ("2.0", "2.1a1")
-assert get_version(None, {"VER": "2.0"}) == ("2.0", "2.1a1")
-assert get_version(None, {"VER": "2.1"}) == ("2.1", "2.2a1")
-assert get_version("2.0a1", {"VER": "2.1"}) == ("2.0a1", "2.0a2")
+assert get_next_version([_release("2.9"), _release("2.65")]) == "2.66"
+assert get_next_version([_release("2.65"), _release("2.65.1")]) == "2.66"
+assert get_next_version([_release("2.65"), _release("2.66", draft=True)]) == "2.66"
+assert (
+    get_next_version([_release("2.65"), _release("2.66a1", prerelease=True)]) == "2.66"
+)
 
 
 if __name__ == "__main__":
